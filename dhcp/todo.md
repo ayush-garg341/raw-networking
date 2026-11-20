@@ -4,3 +4,4 @@
 - Add lease expiration checking code in dhcp client side, so that it renews with dhcp server.
 - Simulate the wrong DNS or gateway IP and blocking the internet access from client - verify this.
 - Handle client disconnect or switch off wifi from client on server side
+- Give this code to gemini and ask for security loop hole or if someone could take over the system where this is running.
