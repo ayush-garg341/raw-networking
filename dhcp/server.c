@@ -67,7 +67,7 @@ size_t build_dhcp_offer(uint8_t *buffer, const uint8_t *client_mac, const uint8_
     dhcp->flags        = htons(0x8000);  // Broadcast flag (tells server to broadcast reply)
     dhcp->ciaddr       = 0;              // Must be 0 in DHCPOFFER because the client does not own the IP yet.
     dhcp->yiaddr       = offered_client_ip;              // Offered IP
-    dhcp->siaddr       = (ip4_t)server_ip;
+    dhcp->siaddr       = (ip4_t)*server_ip;
     dhcp->giaddr       = 0;
     memcpy(dhcp->chaddr, client_mac, 6); // Server MAC inside DHCP payload
     dhcp->magic_cookie = htonl(DHCP_MAGIC_COOKIE);
@@ -93,7 +93,7 @@ size_t build_dhcp_offer(uint8_t *buffer, const uint8_t *client_mac, const uint8_
     // dhcp->options[opt++] = htonl(inet_addr("255.255.255.0"));  // Subnet mask
 
     // Option 3: Router/default gateway
-    opt = add_option_ip(dhcp->options, opt, 3, htonl(inet_addr("192.158.50.1")));
+    opt = add_option_ip(dhcp->options, opt, 3, htonl(inet_addr("192.168.50.1")));
     // dhcp->options[opt++] = 3;
     // dhcp->options[opt++] = 4;  // 4 byte
     // dhcp->options[opt++] = htonl(inet_addr("192.168.50.1"));  // Router default gateway
@@ -157,7 +157,7 @@ size_t build_dhcp_ack(uint8_t *buffer, const uint8_t *client_mac, uint32_t *offe
     dhcp->flags        = htons(0x8000);  // Broadcast flag (tells server to broadcast reply)
     dhcp->ciaddr       = 0;              // Must be 0 in DHCPOFFER because the client does not own the IP yet.
     dhcp->yiaddr       = *offered_client_ip;              // Offered IP
-    dhcp->siaddr       = (ip4_t)server_ip;
+    dhcp->siaddr       = (ip4_t)*server_ip;
     dhcp->giaddr       = 0;
     memcpy(dhcp->chaddr, client_mac, 6); // Server MAC inside DHCP payload
     dhcp->magic_cookie = htonl(DHCP_MAGIC_COOKIE);
@@ -241,6 +241,11 @@ int main() {
         perror("Could not get server IP and MAC\n");
         exit(1);
     }
+    printf("%u.%u.%u.%u\n",
+           (server_ip >> 24) & 0xFF,
+           (server_ip >> 16) & 0xFF,
+           (server_ip >> 8)  & 0xFF,
+           server_ip & 0xFF);
 
     u_int8_t *buffer = malloc(1500 * sizeof(char));
     struct sockaddr_in client_addr;

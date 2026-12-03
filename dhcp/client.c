@@ -20,6 +20,7 @@
 #include<ifaddrs.h>
 #include<sys/random.h>
 #include"common.h"
+#include"processlease.h"
 
 
 /*
@@ -361,6 +362,14 @@ int main(int argc, char* argv[]) {
     PRINT(VERBOSE_LEVEL_INFO, "Default Gateway: %s\n", gw_str);
     PRINT(VERBOSE_LEVEL_INFO, "DNS Server: %s\n", dns_str);
 
+    struct in_addr mask_addr;
+    struct in_addr gw_addr;
+    struct in_addr dns_addr;
+    struct in_addr ip_addr;
+    mask_addr.s_addr = subnet_mask;
+    gw_addr.s_addr = default_gateway;
+    dns_addr.s_addr = dns_name_server;
+
     // Building DHCP request and sending it to server.
     u_int8_t *dhcp_request_buffer = malloc(1500 * sizeof(char));
     packet_len = build_dhcp_request(dhcp_request_buffer, dhcp->yiaddr, dhcp->siaddr, mac, xid);
@@ -394,6 +403,10 @@ int main(int argc, char* argv[]) {
     // Pointers to each layer inside the single buffer
     dhcp_t *dhcp_ack = (dhcp_t *)(buffer + sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr));
 
+    uint32_t server_ip = dhcp_ack->siaddr;
+    struct in_addr server_in_addr;
+    server_in_addr.s_addr = server_ip;
+
     uint32_t offered_ip = dhcp_ack->yiaddr;
     char ip_str[INET_ADDRSTRLEN];  // INET_ADDRSTRLEN is 16 bytes
     // Convert host byte order to network byte order
@@ -411,6 +424,29 @@ int main(int argc, char* argv[]) {
 
     PRINT(VERBOSE_LEVEL_INFO, "Lease time offered is: %u in ACK\n", lease_time);
 
+    struct dhcp_lease *lease = malloc(sizeof(struct dhcp_lease));
+    lease->yiaddr = addr;
+    lease->server_id = server_in_addr;
+    lease->gateway = gw_addr;
+    lease->dns = dns_addr;
+    lease->netmask = mask_addr;
+    lease->acquired_at = time(NULL);
+    lease->lease_time = lease_time;
+    lease->iface[0] = 'v';
+    lease->iface[1] = 'e';
+    lease->iface[2] = 't';
+    lease->iface[3] = 'h';
+    lease->iface[4] = '_';
+    lease->iface[5] = 'c';
+    lease->iface[6] = 'l';
+    lease->iface[7] = 'i';
+    lease->iface[8] = 'e';
+    lease->iface[9] = 'n';
+    lease->iface[10] = 't';
+    lease->iface[11] = '\0';
+
+    int res = save_client_config(lease, "./lease");
+    res = apply_net_config("veth_client", addr, mask_addr, gw_addr);
 
     free(buffer);
     close(sock);

@@ -30,10 +30,17 @@ sudo ip netns exec dhcp_client_ns ip link set lo up
 sudo ip netns exec dhcp_client_ns ip link set veth_client up
 ```
 
+- Compile the client and server
+```
+gcc dhcp/client.c dhcp/processlease.c -o client
+gcc dhcp/server.c dhcp/lease.c -o server
+```
+
 - Launch Your Host-Compiled Client Inside dhcp_client_ns
 ```bash
 sudo ip netns exec dhcp_client_ns ./your_dhcp_client <ifname>
 ```
+
 
 - All these operations will happen inside custom networking namespace `dhcp_client_ns`
 - Bind the client socket to use `veth_client` and server socket to use `veth_server` and all the communication will take place between client and server. As `veth_server` and `veth_client` are wired as two ends of a cable.
@@ -153,3 +160,96 @@ broadcast_addr.sin_addr.s_addr = inet_addr("255.255.255.255");
 - Conver the address into readable form
     - Use `inet_ntoa` in GDB:
         - `p (char *)inet_ntoa(dhcp->yiaddr)` or `p (char *)inet_ntoa(*(struct in_addr *)&dhcp->yiaddr)`
+
+
+### How to store the network details in file??
+- In Linux, you should always write configuration files to a temporary path first and call `rename()`. Because `rename()` is atomic at the filesystem level, any running process reading `/etc/resolv.conf` will never see a half-written or empty file during a lease renewal.
+
+### Are These Details (like ip addr, dns addr, gateway addr, subnet mask) Linux Namespace Specific?
+- Only half of them are. In Linux, network state and filesystem state belong to two completely separate kernel namespaces:
+    - **Network Namespace (netns)** — Isolated: Interface IP addresses, subnet masks, routing tables, ARP caches, and raw/UDP sockets are 100% isolated inside the network namespace. Assigning 192.168.1.50/24 and a default gateway inside client_ns will never affect your host or other namespaces.
+    - **Mount Namespace (mnt)** — Shared by default: Files on disk (/etc/resolv.conf, /var/lib/...) are governed by the mount namespace, not the network namespace. If you run sudo ip netns exec client_ns ./dhcp_client directly on Ubuntu without Docker, your client will overwrite your host's /etc/resolv.conf, and multiple client namespaces writing to a hardcoded /tmp/dhcp.lease will overwrite each other.
+
+### How to test real internet connectivity from inside an isolated netns??
+- Two things must happen after DORA
+    - Your C client must push the received IP, netmask, and gateway into the namespace's kernel stack (not just write them to a file)
+    - Your host machine must forward and NAT traffic from that namespace out to your real internet interface.
+- Writing these files (lease and resolve.conf) only saves state and DNS—to actually make packets route in the kernel, your client still needs to apply yiaddr/netmask and gateway to the interface via ioctl() (SIOCSIFADDR, SIOCSIFNETMASK, SIOCADDRT) or NETLINK_ROUTE sockets.
+
+### How /etc/resolv.conf Works with Linux Namespaces?
+- Network namespaces vs mount namespaces.
+- Linux isolates different system resources using separate namespace types:
+    - **Network Namespace (netns)**: Isolates network interfaces (veth_client), IP addresses, routing tables, ARP caches, and sockets. It does not isolate files on disk.
+    - **Mount Namespace (mnt)**: Isolates filesystem mount points (which file or directory appears at a given path).
+- Because /etc/resolv.conf is a regular file path on disk, creating a network namespace alone does not give that namespace its own DNS configuration. Without filesystem isolation, any process inside dhcp_client_ns that reads or writes /etc/resolv.conf accesses the host's /etc/resolv.conf.
+- What the Host's Original /etc/resolv.conf Is:
+    - On Ubuntu, /etc/resolv.conf is not a plain text file—it is a symbolic link managed by systemd-resolved:
+    ```
+    /etc/resolv.conf  ──(symlink)──▶  ../run/systemd/resolve/stub-resolv.conf
+    ```
+    - Inside that target file is nameserver 127.0.0.53, which tells all normal host applications to send DNS queries to Ubuntu's local stub resolver daemon (systemd-resolved).
+- How /etc/netns/<name>/resolv.conf Binds Inside netns (Without Affecting the Host)
+    - The `iproute2` tool (ip netns exec) has a built-in convention to isolate /etc/resolv.conf per network namespace without modifying your host's DNS setup:
+        - You create a staging file on the host:
+            ```bash
+            sudo mkdir -p /etc/netns/dhcp_client_ns
+            sudo touch /etc/netns/dhcp_client_ns/resolv.conf
+            ```
+
+            - On the host, /etc/netns/dhcp_client_ns/resolv.conf is just an ordinary file sitting in a subfolder. It is not linked or bound to the host's /etc/resolv.conf, so the host continues using 127.0.0.53 untouched.
+        - `ip netns exec` creates a private Mount Namespace: Every time you run `sudo ip netns exec dhcp_client_ns <command>`, the ip utility calls `unshare(CLONE_NEWNS)` to give that command its own private view of the filesystem mount table.
+        - ip performs a single-file Bind Mount inside that private view: ip checks if /etc/netns/dhcp_client_ns/resolv.conf exists. Because it does, ip runs the equivalent of:
+            ```bash
+            mount --bind /etc/netns/dhcp_client_ns/resolv.conf /etc/resolv.conf
+            ```
+            - A bind mount is a kernel Virtual File System (VFS) mapping that attaches an existing file's underlying disk inode onto another path. Inside dhcp_client_ns's temporary mount namespace, /etc/netns/dhcp_client_ns/resolv.conf is laid directly on top of /etc/resolv.conf, covering up the host's symlink.
+    - Why we keep `/etc/resolv.conf` in C code: Your C DHCP client writes to /etc/resolv.conf (not /etc/netns/...). Inside ip netns exec, the kernel redirects that write through the bind mount into Inode #9912 (/etc/netns/dhcp_client_ns/resolv.conf), so the DNS config persists on disk even after the command exits. This also keeps your C binary portable to Docker containers and bare-metal Linux.
+    - Why the host was overwritten earlier: If /etc/netns/dhcp_client_ns/resolv.conf does not exist yet (or is misspelled resolve.conf with an e), ip netns exec skips the bind mount, so /etc/resolv.conf inside the namespace still points to the host's /etc/resolv.conf.
+
+- The rename() vs. fopen(..., "w") (EBUSY) Trap in C
+    - In standard Linux programming, config files are updated atomically by writing to /etc/resolv.conf.tmp and calling rename("/etc/resolv.conf.tmp", "/etc/resolv.conf"). Inside ip netns exec, this fails:
+        - Because /etc/resolv.conf is an **active** single-file mount point, the Linux kernel forbids rename() from unlinking and replacing it, returning errno = EBUSY ("Device or resource busy").
+        - When rename() fails silently, the DNS text stays stranded in /etc/resolv.conf.tmp, leaving /etc/netns/dhcp_client_ns/resolv.conf empty (0 bytes).
+        - The Fix: Open /etc/resolv.conf directly with fopen("/etc/resolv.conf", "w"). Opening in "w" mode truncates and writes data straight through the bind mount into the existing underlying inode without attempting to replace the mount point itself.
+
+### Kernel Routing, IP Forwarding, NAT, and Masquerading
+- Writing Files vs. Configuring the Kernel
+- Saving ip=192.168.50.2, gateway=192.168.50.1, and dns=8.8.8.8 into a .lease file only records state on disk. For the kernel inside dhcp_client_ns to actually transmit packets, your C client must configure the network stack via ioctl() in strict order:
+    - SIOCSIFADDR: Assign 192.168.50.2 to veth_client.
+    - SIOCSIFNETMASK: Assign 255.255.255.0 (/24).
+    - SIOCSIFFLAGS (IFF_UP | IFF_RUNNING): Bring the link up. This causes the kernel to automatically insert the connected subnet route (192.168.50.0/24 ... scope link).
+    - SIOCADDRT: Install the default gateway (0.0.0.0/0 via 192.168.50.1). This must happen after step 3; otherwise the kernel does not know 192.168.50.1 is reachable on-link and rejects the route with ENETUNREACH. (Also ensure sin_family = AF_INET is set on rt_dst, rt_genmask, and rt_gateway, and do not call htonl() on in_addr values already parsed in network byte order from the DHCP packet).
+
+- How the Two Routing Table Entries Work
+    - Once configured, ip route show inside dhcp_client_ns displays two routes:
+        ```bash
+        default via 192.168.50.1 dev veth_client
+        192.168.50.0/24 dev veth_client proto kernel scope link src 192.168.50.2
+        ```
+        - 192.168.50.0/24 ... scope link (Local Subnet Route): Matches any destination IP in 192.168.50.0/24. By Longest Prefix Match, /24 takes priority over default (/0). scope link means the destination sits directly on the local Layer 2 wire with no router in between, so the kernel sends an ARP request for the destination IP itself (e.g., 192.168.50.1). src 192.168.50.2 sets the default source IP on outbound packets.
+        - default via 192.168.50.1 dev veth_client (0.0.0.0/0 Fallback Route): Matches any destination outside 192.168.50.0/24 (such as 8.8.8.8). Instead of ARPing for 8.8.8.8, the kernel ARPs for the next-hop gateway's MAC (192.168.50.1) and transmits the frame out veth_client. (If this line is missing, ping 8.8.8.8 immediately fails locally with Network is unreachable.)
+
+- End-to-End Packet Journey & Why Both Forwarding and NAT Are Needed
+    - In your setup, veth_client sits inside dhcp_client_ns while its peer veth_server (192.168.50.1/24) sits in the host's root namespace. Every frame leaving veth_client physically arrives on veth_server on the host.
+    - Pinging 192.168.50.1: Succeeds without forwarding or NAT because 192.168.50.1 is a local IP owned by the host itself.
+    - Pinging 8.8.8.8: Hits two separate walls on the host unless both are configured:
+        - Wall 1: IP Forwarding (net.ipv4.ip_forward = 1)
+            - When a packet arrives on veth_server with Dst IP = 8.8.8.8, the host sees that 8.8.8.8 does not belong to any local host interface—it must be routed from veth_server out through the host's internet NIC (wlp2s0/eth0).
+            - Linux defaults to net.ipv4.ip_forward = 0 so regular computers do not act as routers, causing the host kernel to immediately drop the packet.
+            - Additionally, if Docker is installed on Ubuntu, Docker sets the iptables FORWARD chain default policy to DROP, so explicit ACCEPT rules are needed to allow packets between veth_server and your outbound NIC.
+        - Wall 2: NAT and Masquerading ( iptables -t nat -A POSTROUTING ... -j MASQUERADE )
+            - Even with ip_forward = 1, the host forwards the packet out your Wi-Fi/Ethernet card with its original header (Src IP = 192.168.50.2, Dst IP = 8.8.8.8). This breaks the return path for two reasons:
+            - 192.168.50.2 is a private, unroutable IP address on the public internet.
+            - Your home router only knows its own LAN subnet (e.g., 192.168.29.0/24). When 8.8.8.8 replies, your home router has no route telling it that 192.168.50.0/24 lives behind your Ubuntu laptop (192.168.29.15), so it drops the reply.
+            - What MASQUERADE (Dynamic Source NAT) does: In the POSTROUTING hook—right before the packet leaves your host's outbound NIC—the kernel rewrites the Source IP from 192.168.50.2 to your host's own LAN IP (192.168.29.15) and records the translation in its connection-tracking (conntrack) table.
+            - (MASQUERADE is a specialized form of Source NAT (SNAT) that automatically looks up the outbound interface's current IP address rather than hardcoding a static IP, making it ideal for laptops whose Wi-Fi IP may change.)
+
+- Enable IP forwarding and NAT on the host.
+```bash
+OUT_IF=$(ip route show default | awk '{print $5; exit}')
+
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo iptables -t nat -A POSTROUTING -s 192.168.50.0/24 -o "$OUT_IF" -j MASQUERADE
+sudo iptables -A FORWARD -i veth_server -o "$OUT_IF" -j ACCEPT
+sudo iptables -A FORWARD -i "$OUT_IF" -o veth_server -m state --state RELATED,ESTABLISHED -j ACCEPT
+```
