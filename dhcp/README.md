@@ -253,3 +253,30 @@ sudo iptables -t nat -A POSTROUTING -s 192.168.50.0/24 -o "$OUT_IF" -j MASQUERAD
 sudo iptables -A FORWARD -i veth_server -o "$OUT_IF" -j ACCEPT
 sudo iptables -A FORWARD -i "$OUT_IF" -o veth_server -m state --state RELATED,ESTABLISHED -j ACCEPT
 ```
+
+### How poll is helping here to create FSM code?? How state machines are interacting?? How it is created??
+- `poll()` does not create the Finite State Machine (FSM). Instead, your code is split into two completely separate jobs:
+    - The FSM is the brain: Just an enum variable (ctx.state) plus switch/if rules that say "If I am in State X and Event Y happens, do Action Z and change ctx.state to State W."
+    - poll() is the doorbell: A dumb loop that sleeps until one of two external events happens (a packet arrives or a timer expires) and hands that event to the brain.
+- poll() returns an int indicating how many file descriptors in your pollfd array are ready or have an event/error (> 0), 0 if the timeout expired before anything was ready, or -1 if an error occurred (setting errno).
+    - The return value tells you how many descriptors have activity, not which ones or what happened. 
+- The Mental Shift: Linear Code vs. FSM
+    - In your original linear code, the line number where the CPU was paused was your state:
+        - Paused at the first recvfrom() meant "I am waiting for DHCPOFFER."
+        - Paused at the second recvfrom() meant "I am waiting for DHCPACK."
+    - That breaks as soon as you add timers or packet loss, because recvfrom() can only wait for a packet—it cannot simultaneously wake up at T1, retry a dropped DISCOVER, or ignore a stray ARP frame without freezing.
+    - In an FSM, you move "where am I?" out of the line number and into a variable (ctx.state). Every function does one tiny piece of work and immediately returns to poll().
+- How an FSM Is Built in C?
+    - There is no special C syntax for an FSM. You build one with three pieces:
+        - A state variable (ctx.state): Remembers where you left off across loop iterations (STATE_INIT, STATE_SELECTING, STATE_REQUESTING, STATE_BOUND, STATE_RENEWING, STATE_REBINDING).
+        - Two event handlers:
+            - on_timeout(&ctx) — runs whenever poll() returns 0 (deadline reached).
+            - on_packet(&ctx) — runs whenever poll() returns 1 (frame arrived on veth_client).
+        - State checks inside each handler: Each handler inspects ctx.state to decide what the event means right now and overwrites ctx.state to the next state before returning.
+- Notice why the exact same poll() call handles every phase of DHCP:
+    - When ctx.state is SELECTING, a timeout (ready == 0) means "No offer arrived, resend DISCOVER."
+    - When ctx.state is BOUND, the exact same timeout (ready == 0) means "T1 fired, start renewing."
+    - When ctx.state is REBINDING, a timeout past exp_ms means "Lease died, strip the IP and reset to INIT."
+    - poll() only answers when to wake up. ctx.state tells your code what to do once it wakes up.
+
+![This is a state diagram.](poll.png "This is a sample image.")

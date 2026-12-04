@@ -12,13 +12,17 @@
 #define __FAVOR_BSD
 #include<netinet/udp.h> // Defines the udphdr structure for inspecting or building raw UDP datagrams.
 #include<stdio.h>
+#include<stddef.h>
+#include<stdbool.h>
 #include<stdint.h>
 #include<stdlib.h>
 #include<string.h>
 #include<unistd.h>
 #include<errno.h>
+#include<poll.h>
 #include<ifaddrs.h>
 #include<sys/random.h>
+#include<signal.h>
 #include"common.h"
 #include"processlease.h"
 
@@ -246,6 +250,346 @@ size_t build_dhcp_request(uint8_t *buffer, ip4_t yiaddr, ip4_t siaddr, const uin
     return total_len;
 }
 
+typedef enum {
+    STATE_INIT,
+    STATE_SELECTING,
+    STATE_REQUESTING,
+    STATE_BOUND,
+    STATE_RENEWING,
+    STATE_REBINDING
+} dhcp_state_t;
+
+typedef struct {
+    int sock;
+    struct sockaddr_ll sll;
+    char dev[IFNAMSIZ];
+    u_int8_t mac[6];
+
+    dhcp_state_t state;
+    uint32_t xid;
+    int retry_count;
+
+    // Raw header fields preserved for build_dhcp_request()
+    uint32_t offered_ip_raw;
+    uint32_t server_ip_raw;
+
+    // Parsed lease parameters
+    struct dhcp_lease lease;
+
+    // Monotonic deadlines (ms)
+    uint64_t next_timer_ms;
+    uint64_t t1_ms;
+    uint64_t t2_ms;
+    uint64_t exp_ms;
+} dhcp_client_t;
+
+typedef struct {
+    uint8_t msg_type;
+    uint32_t subnet_mask;
+    uint32_t gateway;
+    uint32_t dns_server;
+    uint32_t server_id;
+    uint32_t lease_time;
+    bool has_subnet;
+    bool has_gateway;
+    bool has_dns;
+    bool has_lease_time;
+} parsed_options_t;
+
+static volatile sig_atomic_t keep_running = 1;
+
+static void handle_sigint(int sig) {
+    (void)sig;
+    keep_running = 0;
+}
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
+static uint64_t half_remaining_ms(uint64_t now, uint64_t target) {
+    if (target <= now) return 0;
+    uint64_t half = (target - now) / 2;
+    // RFC 2131 specifies a 60,000 ms floor; 1,000 ms keeps short lab leases responsive
+    return (half < 1000ULL) ? 1000ULL : half;
+}
+
+/* Walk DHCP TLV options safely within packet bounds */
+static void parse_dhcp_options(const uint8_t *opts, size_t max_len, parsed_options_t *out) {
+    memset(out, 0, sizeof(*out));
+    size_t i = 0;
+
+    while (i < max_len) {
+        uint8_t code = opts[i++];
+        if (code == DHCP_OPT_PAD) continue;
+        if (code == DHCP_OPT_END) break;
+
+        if (i >= max_len) break;
+        uint8_t len = opts[i++];
+        if (i + len > max_len) break;
+
+        if (code == DHCP_OPT_MSG_TYPE && len == 1) {
+            out->msg_type = opts[i];
+        } else if (code == DHCP_OPT_SUBNET && len == 4) {
+            memcpy(&out->subnet_mask, &opts[i], 4);
+            out->subnet_mask = ntohl(out->subnet_mask);
+            out->has_subnet = true;
+        } else if (code == DHCP_OPT_ROUTER && len >= 4) {
+            memcpy(&out->gateway, &opts[i], 4);
+            out->gateway = ntohl(out->gateway);
+            out->has_gateway = true;
+        } else if (code == DHCP_OPT_DNS && len >= 4) {
+            memcpy(&out->dns_server, &opts[i], 4);
+            out->dns_server = ntohl(out->dns_server);
+            out->has_dns = true;
+        } else if (code == DHCP_OPT_LEASE && len == 4) {
+            memcpy(&out->lease_time, &opts[i], 4);
+            out->lease_time = ntohl(out->lease_time);
+            out->has_lease_time = true;
+        } else if (code == DHCP_OPT_SERVERID && len == 4) {
+            memcpy(&out->server_id, &opts[i], 4);
+            out->server_id = ntohl(out->server_id);
+        }
+
+        i += len;
+    }
+}
+
+static int send_discover_pkt(dhcp_client_t *ctx) {
+    uint8_t tx_buf[1500];
+    memset(tx_buf, 0, sizeof(tx_buf));
+
+    size_t packet_len = build_dhcp_discover(tx_buf, ctx->mac, ctx->xid);
+    ssize_t sent = sendto(ctx->sock, tx_buf, packet_len, 0,
+                          (struct sockaddr *)&ctx->sll, sizeof(ctx->sll));
+    if (sent < 0) {
+        perror("sendto DHCPDISCOVER failed");
+        return -1;
+    }
+    PRINT(VERBOSE_LEVEL_INFO, "Sent DHCPDISCOVER (%zd bytes) via %s (XID: 0x%08x)\n",
+          sent, ctx->dev, ctx->xid);
+    return 0;
+}
+
+static int send_request_pkt(dhcp_client_t *ctx, const char *phase) {
+    uint8_t tx_buf[1500];
+    memset(tx_buf, 0, sizeof(tx_buf));
+
+    size_t packet_len = build_dhcp_request(tx_buf, ctx->offered_ip_raw,
+                                           ctx->server_ip_raw, ctx->mac, ctx->xid);
+    ssize_t sent = sendto(ctx->sock, tx_buf, packet_len, 0,
+                          (struct sockaddr *)&ctx->sll, sizeof(ctx->sll));
+    if (sent < 0) {
+        perror("sendto DHCPREQUEST failed");
+        return -1;
+    }
+    PRINT(VERBOSE_LEVEL_INFO, "Sent DHCPREQUEST [%s] (%zd bytes) via %s (XID: 0x%08x)\n",
+          phase, sent, ctx->dev, ctx->xid);
+    return 0;
+}
+
+/* Handle timer expirations (retransmissions, T1 renew, T2 rebind, lease expiry) */
+static void on_timeout(dhcp_client_t *ctx) {
+    uint64_t now = now_ms();
+    switch(ctx->state) {
+    case STATE_INIT:
+        ctx->xid = generate_xid();
+        ctx->retry_count = 0;
+        send_discover_pkt(ctx);
+        ctx->state = STATE_SELECTING;
+        ctx->next_timer_ms = now + 2000ULL;
+        break;
+
+    case STATE_SELECTING: {
+        ctx->retry_count++;
+        int shift = (ctx->retry_count > 4) ? 4 : ctx->retry_count;
+        uint64_t backoff = 2000ULL << shift; // 4s, 8s, 16s, 32s cap
+        PRINT(VERBOSE_LEVEL_INFO, "No DHCPOFFER received; retrying DISCOVER (attempt %d)\n",
+              ctx->retry_count + 1);
+        send_discover_pkt(ctx);
+        ctx->next_timer_ms = now + backoff;
+        break;
+    }
+
+    case STATE_REQUESTING:
+        if(ctx->retry_count > 4) {
+            PRINT(VERBOSE_LEVEL_ERROR, "DHCPREQUEST timed out; restarting DORA\n");
+            ctx->state = STATE_INIT;
+            ctx->next_timer_ms = now;
+        } else {
+            ctx->retry_count++;
+            send_request_pkt(ctx, "SELECTING-RETRY");
+            ctx->next_timer_ms = now + 2000ULL;
+        }
+        break;
+
+    case STATE_BOUND:
+        PRINT(VERBOSE_LEVEL_INFO, "T1 timer fired -> entering RENEWING state\n");
+        ctx->xid = generate_xid();
+        ctx->state = STATE_RENEWING;
+        send_request_pkt(ctx, "RENEWING");
+        ctx->next_timer_ms = now + half_remaining_ms(now, ctx->t2_ms);
+        if (ctx->next_timer_ms > ctx->t2_ms) ctx->next_timer_ms = ctx->t2_ms;
+        break;
+
+    case STATE_RENEWING:
+        if (now >= ctx->t2_ms) {
+            PRINT(VERBOSE_LEVEL_INFO, "T2 timer fired -> entering REBINDING state\n");
+            ctx->state = STATE_REBINDING;
+            send_request_pkt(ctx, "REBINDING");
+            ctx->next_timer_ms = now + half_remaining_ms(now, ctx->exp_ms);
+            if (ctx->next_timer_ms > ctx->exp_ms) ctx->next_timer_ms = ctx->exp_ms;
+        } else {
+            send_request_pkt(ctx, "RENEWING-RETRY");
+            ctx->next_timer_ms = now + half_remaining_ms(now, ctx->t2_ms);
+            if (ctx->next_timer_ms > ctx->t2_ms) ctx->next_timer_ms = ctx->t2_ms;
+        }
+        break;
+
+    case STATE_REBINDING:
+        if (now >= ctx->exp_ms) {
+            PRINT(VERBOSE_LEVEL_ERROR, "Lease expired! Clearing IP on %s and restarting DORA\n",
+                  ctx->dev);
+            clear_net_config(ctx->dev);
+            ctx->state = STATE_INIT;
+            ctx->next_timer_ms = now;
+        } else {
+            send_request_pkt(ctx, "REBINDING-RETRY");
+            ctx->next_timer_ms = now + half_remaining_ms(now, ctx->exp_ms);
+            if (ctx->next_timer_ms > ctx->exp_ms) ctx->next_timer_ms = ctx->exp_ms;
+        }
+        break;
+    }
+}
+
+/* Handle incoming packets from AF_PACKET socket */
+static void on_packet(dhcp_client_t *ctx) {
+    uint8_t rx_buf[1500];
+    struct sockaddr_ll src_addr;
+    socklen_t addr_len = sizeof(src_addr);
+
+    ssize_t bytes_received = recvfrom(ctx->sock, rx_buf, sizeof(rx_buf), 0,
+                                      (struct sockaddr *)&src_addr, &addr_len);
+    if (bytes_received < 0) {
+        if (errno != EINTR && errno != EAGAIN) perror("recvfrom failed");
+        return;
+    }
+
+    // 1. Ignore our own outgoing frames echoed back by ETH_P_ALL
+    if (src_addr.sll_pkttype == PACKET_OUTGOING) return;
+
+    // 2. Validate Ethernet -> IPv4 -> UDP -> DHCP headers
+    size_t min_len = sizeof(struct ethhdr) + sizeof(struct iphdr) +
+                     sizeof(struct udphdr) + offsetof(dhcp_t, options);
+    if ((size_t)bytes_received < min_len) return;
+
+    struct ethhdr *eth = (struct ethhdr *)rx_buf;
+    if (ntohs(eth->h_proto) != ETH_P_IP) return;
+
+    struct iphdr *ip = (struct iphdr *)(rx_buf + sizeof(struct ethhdr));
+    size_t ip_hdr_len = (size_t)ip->ihl * 4;
+    if (ip->version != 4 || ip->protocol != IPPROTO_UDP) return;
+
+    size_t udp_offset = sizeof(struct ethhdr) + ip_hdr_len;
+    if ((size_t)bytes_received < udp_offset + sizeof(struct udphdr) + offsetof(dhcp_t, options)) {
+        return;
+    }
+
+    struct udphdr *udp = (struct udphdr *)(rx_buf + udp_offset);
+    if (ntohs(udp->source) != 67 || ntohs(udp->dest) != 68) return;
+
+    size_t dhcp_offset = udp_offset + sizeof(struct udphdr);
+    dhcp_t *dhcp = (dhcp_t *)(rx_buf + dhcp_offset);
+
+    // 3. Verify transaction ID (XID) and client MAC address
+    if (dhcp->xid != ctx->xid) return;
+    if (memcmp(dhcp->chaddr, ctx->mac, 6) != 0) return;
+
+    size_t opts_offset = dhcp_offset + offsetof(dhcp_t, options);
+    size_t opts_len = (size_t)bytes_received - opts_offset;
+
+    parsed_options_t opts;
+    parse_dhcp_options(dhcp->options, opts_len, &opts);
+
+    uint64_t now = now_ms();
+
+    if (ctx->state == STATE_SELECTING && opts.msg_type == DHCP_OFFER) {
+        PRINT(VERBOSE_LEVEL_INFO, "Received DHCPOFFER (%zd bytes)\n", bytes_received);
+
+        ctx->offered_ip_raw = dhcp->yiaddr;
+        ctx->server_ip_raw  = dhcp->siaddr;
+
+        if (opts.has_subnet)  ctx->lease.netmask.s_addr = opts.subnet_mask;
+        if (opts.has_gateway) ctx->lease.gateway.s_addr = opts.gateway;
+        if (opts.has_dns)     ctx->lease.dns.s_addr     = opts.dns_server;
+
+        char mask_str[INET_ADDRSTRLEN], gw_str[INET_ADDRSTRLEN], dns_str[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &ctx->lease.netmask, mask_str, INET_ADDRSTRLEN);
+        inet_ntop(AF_INET, &ctx->lease.gateway, gw_str, INET_ADDRSTRLEN);
+        inet_ntop(AF_INET, &ctx->lease.dns, dns_str, INET_ADDRSTRLEN);
+
+        PRINT(VERBOSE_LEVEL_INFO, "Offer -> Mask: %s | GW: %s | DNS: %s\n",
+              mask_str, gw_str, dns_str);
+
+        ctx->retry_count = 0;
+        send_request_pkt(ctx, "REQUESTING");
+        ctx->state = STATE_REQUESTING;
+        ctx->next_timer_ms = now + 2000ULL;
+
+    } else if ((ctx->state == STATE_REQUESTING ||
+    ctx->state == STATE_RENEWING   ||
+    ctx->state == STATE_REBINDING) && opts.msg_type == DHCP_ACK) {
+
+        PRINT(VERBOSE_LEVEL_INFO, "Received DHCPACK (%zd bytes)\n", bytes_received);
+
+        ctx->offered_ip_raw = dhcp->yiaddr;
+        ctx->server_ip_raw  = dhcp->siaddr;
+
+        struct in_addr addr;
+        addr.s_addr = htonl(dhcp->yiaddr);
+
+        struct in_addr server_in_addr;
+        server_in_addr.s_addr = dhcp->siaddr;
+
+        if (opts.has_subnet)  ctx->lease.netmask.s_addr = opts.subnet_mask;
+        if (opts.has_gateway) ctx->lease.gateway.s_addr = opts.gateway;
+        if (opts.has_dns)     ctx->lease.dns.s_addr     = opts.dns_server;
+
+        uint32_t lease_time = opts.has_lease_time ? opts.lease_time : 60;
+
+        char ip_str[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &addr, ip_str, INET_ADDRSTRLEN);
+        PRINT(VERBOSE_LEVEL_INFO, "Bound IP: %s | Lease time: %u sec\n", ip_str, lease_time);
+
+        ctx->lease.yiaddr      = addr;
+        ctx->lease.server_id   = server_in_addr;
+        ctx->lease.acquired_at = time(NULL);
+        ctx->lease.lease_time  = lease_time;
+        strncpy(ctx->lease.iface, ctx->dev, IFNAMSIZ - 1);
+        ctx->lease.iface[IFNAMSIZ - 1] = '\0';
+
+        save_client_config(&ctx->lease, "./lease");
+        apply_net_config(ctx->dev, ctx->lease.yiaddr, ctx->lease.netmask, ctx->lease.gateway);
+
+        uint64_t lease_ms = (uint64_t)lease_time * 1000ULL;
+        ctx->t1_ms  = now + (lease_ms / 2);          // 50%
+        ctx->t2_ms  = now + ((lease_ms * 7) / 8);    // 87.5%
+        ctx->exp_ms = now + lease_ms;                // 100%
+
+        ctx->state = STATE_BOUND;
+        ctx->next_timer_ms = ctx->t1_ms;
+
+        PRINT(VERBOSE_LEVEL_INFO, "Sleeping until T1 (%u ms)\n", (unsigned)(lease_ms / 2));
+
+    } else if (opts.msg_type == DHCP_NAK) {
+        PRINT(VERBOSE_LEVEL_ERROR, "Received DHCPNAK -> clearing IP and restarting DORA\n");
+        clear_net_config(ctx->dev);
+        ctx->state = STATE_INIT;
+        ctx->next_timer_ms = now;
+    }
+}
 
 int main(int argc, char* argv[]) {
 
@@ -257,6 +601,9 @@ int main(int argc, char* argv[]) {
         printf("Usage: %s <interface>\n", argv[0]);
         return 0;
     }
+
+    signal(SIGINT, handle_sigint);
+    signal(SIGTERM, handle_sigint);
 
     dev = argv[1];
 
@@ -271,9 +618,14 @@ int main(int argc, char* argv[]) {
     PRINT(VERBOSE_LEVEL_INFO, "%s MAC : %02X:%02X:%02X:%02X:%02X:%02X",
           dev, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
+
+    dhcp_client_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    strncpy(ctx.dev, dev, IFNAMSIZ - 1);
+
     // 1. Create a Layer 2 raw socket, AF_PACKET and SOCK_RAW
-    int sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-    if (sock < 0) {
+    ctx.sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (ctx.sock < 0) {
         perror("socket failed (run with sudo)");
         return 1;
     }
@@ -282,173 +634,51 @@ int main(int argc, char* argv[]) {
     unsigned int if_index = if_nametoindex(dev);
     if (if_index == 0) {
         perror("if_nametoindex failed");
-        close(sock);
+        close(ctx.sock);
         return 1;
     }
 
     PRINT(VERBOSE_LEVEL_INFO, "Interface index is %d\n", if_index);
 
     // 3. Bind the raw socket exclusively to veth_client
-    struct sockaddr_ll sll;
-    memset(&sll, 0, sizeof(sll));
-    sll.sll_family   = AF_PACKET;
-    sll.sll_ifindex  = if_index;
-    sll.sll_protocol = htons(ETH_P_ALL);
+    ctx.sll.sll_family   = AF_PACKET;
+    ctx.sll.sll_ifindex  = if_index;
+    ctx.sll.sll_protocol = htons(ETH_P_ALL);
 
-    if (bind(sock, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+    if (bind(ctx.sock, (struct sockaddr *)&ctx.sll, sizeof(ctx.sll)) < 0) {
         perror("bind failed");
-        close(sock);
+        close(ctx.sock);
         return 1;
     }
 
-    // 4. Build the packet and save its exact byte length
-    u_int8_t *buffer = malloc(1500 * sizeof(char));
-    uint32_t xid = generate_xid();
-    size_t packet_len = build_dhcp_discover(buffer, mac, xid);
-    PRINT(VERBOSE_LEVEL_INFO, "Total packet len (DHCP DISCOVER) is: %ld\n", packet_len);
+    ctx.state = STATE_INIT;
+    ctx.next_timer_ms = now_ms(); // Trigger initial DHCPDISCOVER immediately
 
-    // 5. Send the raw Ethernet frame out of veth_client
-    ssize_t sent = sendto(sock, buffer, packet_len, 0, (struct sockaddr *)&sll, sizeof(sll));
-    if (sent < 0) {
-        perror("sendto failed");
-        free(buffer);
-        close(sock);
-        return 1;
+    struct pollfd pfd = {
+        .fd = ctx.sock,
+        .events = POLLIN
+    };
+
+    while(keep_running) {
+        uint64_t now = now_ms();
+        int timeout_ms = (ctx.next_timer_ms > now)
+                         ? (int)(ctx.next_timer_ms - now)
+                         : 0;
+
+        int ready = poll(&pfd, 1, timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            perror("poll failed");
+            break;
+        }
+
+        if (ready > 0 && (pfd.revents & POLLIN)) {
+            on_packet(&ctx);
+        } else if (ready == 0) {
+            on_timeout(&ctx);
+        }
     }
 
-    PRINT(VERBOSE_LEVEL_INFO, "Sent DHCPDISCOVER (%zd bytes) via %s (XID: 0x%08x)\n", sent, dev, xid);
-
-
-    // Receive DHCP offer from DHCP server
-    struct sockaddr_ll server_addr;
-    socklen_t addr_len = sizeof(server_addr);
-    memset(buffer, 0, 1500);
-
-    ssize_t bytes_received = recvfrom(sock, buffer, 1500, 0,
-                                      (struct sockaddr *)&server_addr, &addr_len);
-
-    if (bytes_received < 0) {
-        perror("recvfrom failed");
-        exit(1);
-    }
-    PRINT(VERBOSE_LEVEL_INFO, "Recieved %d bytes from DHCP server in Offer\n", bytes_received);
-
-    // Pointers to each layer inside the single buffer
-    struct ethhdr *eth  = (struct ethhdr *)buffer;
-    struct iphdr  *ip   = (struct iphdr *)(buffer + sizeof(struct ethhdr));
-    struct udphdr *udp  = (struct udphdr *)(buffer + sizeof(struct ethhdr) + sizeof(struct iphdr));
-    dhcp_t *dhcp = (dhcp_t *)(buffer + sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr));
-    // Store different configuration send to you like DNS, gateway IP in variables
-    uint32_t subnet_mask;
-    uint32_t default_gateway;
-    uint32_t dns_name_server;
-    memcpy(&subnet_mask, &dhcp->options[11], 4);
-    memcpy(&default_gateway, &dhcp->options[17], 4);
-    memcpy(&dns_name_server, &dhcp->options[23], 4);
-
-    subnet_mask = ntohl(subnet_mask);
-    default_gateway = ntohl(default_gateway);
-    dns_name_server = ntohl(dns_name_server);
-
-    char mask_str[INET_ADDRSTRLEN];
-    char gw_str[INET_ADDRSTRLEN];
-    char dns_str[INET_ADDRSTRLEN];
-
-    inet_ntop(AF_INET, &subnet_mask, mask_str, INET_ADDRSTRLEN);
-    inet_ntop(AF_INET, &default_gateway, gw_str, INET_ADDRSTRLEN);
-    inet_ntop(AF_INET, &dns_name_server, dns_str, INET_ADDRSTRLEN);
-
-    PRINT(VERBOSE_LEVEL_INFO, "Subnet Mask: %s\n", mask_str);
-    PRINT(VERBOSE_LEVEL_INFO, "Default Gateway: %s\n", gw_str);
-    PRINT(VERBOSE_LEVEL_INFO, "DNS Server: %s\n", dns_str);
-
-    struct in_addr mask_addr;
-    struct in_addr gw_addr;
-    struct in_addr dns_addr;
-    struct in_addr ip_addr;
-    mask_addr.s_addr = subnet_mask;
-    gw_addr.s_addr = default_gateway;
-    dns_addr.s_addr = dns_name_server;
-
-    // Building DHCP request and sending it to server.
-    u_int8_t *dhcp_request_buffer = malloc(1500 * sizeof(char));
-    packet_len = build_dhcp_request(dhcp_request_buffer, dhcp->yiaddr, dhcp->siaddr, mac, xid);
-
-    PRINT(VERBOSE_LEVEL_INFO, "Total packet len (DHCP REQUEST) is: %ld\n", packet_len);
-
-    // 5. Send the raw Ethernet frame out of veth_client
-    sent = sendto(sock, dhcp_request_buffer, packet_len, 0, (struct sockaddr *)&sll, sizeof(sll));
-    if (sent < 0) {
-        perror("sendto failed");
-        free(buffer);
-        close(sock);
-        return 1;
-    }
-
-    PRINT(VERBOSE_LEVEL_INFO, "Sent DHCP REQUEST (%zd bytes) via %s (XID: 0x%08x)\n", sent, dev, xid);
-
-    // Receive DHCP offer from DHCP server
-    struct sockaddr_ll server_addr_ack;
-    socklen_t addr_len_ack = sizeof(server_addr);
-    memset(buffer, 0, 1500);
-
-    bytes_received = recvfrom(sock, buffer, 1500, 0,
-                              (struct sockaddr *)&server_addr_ack, &addr_len_ack);
-
-    if (bytes_received < 0) {
-        perror("recvfrom failed");
-        exit(1);
-    }
-    PRINT(VERBOSE_LEVEL_INFO, "Recieved %d bytes from DHCP server in ACK\n", bytes_received);
-    // Pointers to each layer inside the single buffer
-    dhcp_t *dhcp_ack = (dhcp_t *)(buffer + sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr));
-
-    uint32_t server_ip = dhcp_ack->siaddr;
-    struct in_addr server_in_addr;
-    server_in_addr.s_addr = server_ip;
-
-    uint32_t offered_ip = dhcp_ack->yiaddr;
-    char ip_str[INET_ADDRSTRLEN];  // INET_ADDRSTRLEN is 16 bytes
-    // Convert host byte order to network byte order
-    struct in_addr addr;
-    addr.s_addr = htonl(offered_ip);
-    // Convert binary IP to readable string
-    inet_ntop(AF_INET, &addr, ip_str, INET_ADDRSTRLEN);
-    PRINT(VERBOSE_LEVEL_INFO, "Offered IP to the client is: %s\n", ip_str);
-
-    uint32_t lease_time = 0;;
-    if(dhcp_ack->options[9] == 51 && dhcp_ack->options[10] == 4) {
-        memcpy(&lease_time, &dhcp->options[11], 4);
-        lease_time = ntohl(lease_time);
-    }
-
-    PRINT(VERBOSE_LEVEL_INFO, "Lease time offered is: %u in ACK\n", lease_time);
-
-    struct dhcp_lease *lease = malloc(sizeof(struct dhcp_lease));
-    lease->yiaddr = addr;
-    lease->server_id = server_in_addr;
-    lease->gateway = gw_addr;
-    lease->dns = dns_addr;
-    lease->netmask = mask_addr;
-    lease->acquired_at = time(NULL);
-    lease->lease_time = lease_time;
-    lease->iface[0] = 'v';
-    lease->iface[1] = 'e';
-    lease->iface[2] = 't';
-    lease->iface[3] = 'h';
-    lease->iface[4] = '_';
-    lease->iface[5] = 'c';
-    lease->iface[6] = 'l';
-    lease->iface[7] = 'i';
-    lease->iface[8] = 'e';
-    lease->iface[9] = 'n';
-    lease->iface[10] = 't';
-    lease->iface[11] = '\0';
-
-    int res = save_client_config(lease, "./lease");
-    res = apply_net_config("veth_client", addr, mask_addr, gw_addr);
-
-    free(buffer);
-    close(sock);
+    close(ctx.sock);
     return 0;
 }

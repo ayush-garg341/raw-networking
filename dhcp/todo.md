@@ -1,8 +1,11 @@
 - Save the details ( configuration details ) in config file /etc/resolv.conf on client side. -> Done
 - Check the internet connectivity after saving wrong details.. -> Done
+- Build multi-threaded server to handle concurrent clients -> Not needed as no blocking IO
+- Use the appropriate lock primitives while handling IPs in concurrent env -> Not needed as no blocking IO
+- Add lease expiration checking code in dhcp client side, so that it renews with dhcp server. -> Done
+- Handle client disconnect or switch off wifi from client on server side -> Not needed
+    - the server keeps the IP marked as BOUND for the entire remaining lease duration.
+    - DHCP runs over connectionless UDP and has no heartbeat, keepalive, or session tracking. Once the server sends DHCPACK, it treats the lease as a fixed-time reservation (expires_at) and never checks whether the client is still online.
+    - Graceful Disconnect (DHCPRELEASE): RFC 2131 defines a DHCPRELEASE message (Message Type 7) that a client can unicast to the server when releasing its network interface cleanly (for example, running sudo dhclient -r on Linux). When a server receives DHCPRELEASE, it immediately transitions that IP from BOUND back to FREE.
 
-- Build multi-threaded server to handle concurrent clients
-- Use the appropriate lock primitives while handling IPs in concurrent env
-- Add lease expiration checking code in dhcp client side, so that it renews with dhcp server.
-- Handle client disconnect or switch off wifi from client on server side
 - Give this code to gemini and ask for security loop hole or if someone could take over the system where this is running.

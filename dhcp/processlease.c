@@ -100,3 +100,20 @@ int apply_net_config(const char *iface, struct in_addr ip, struct in_addr mask, 
     close(fd);
     return 0;
 }
+
+/* Strip IPv4 address (and auto-remove connected/default routes) on expiration or NAK */
+void clear_net_config(const char *iface) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, iface, IFNAMSIZ - 1);
+
+    struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+    sin->sin_family = AF_INET;
+    sin->sin_addr.s_addr = 0;
+    ioctl(fd, SIOCSIFADDR, &ifr);
+
+    close(fd);
+}

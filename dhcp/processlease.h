@@ -22,3 +22,5 @@ struct dhcp_lease{
 int save_client_config(const struct dhcp_lease *lease, const char *lease_path);
 
 int apply_net_config(const char *iface, struct in_addr ip, struct in_addr mask, struct in_addr gw);
+
+void clear_net_config(const char *iface);

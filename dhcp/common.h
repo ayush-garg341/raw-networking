@@ -43,14 +43,24 @@ typedef struct dhcp {
 
 #define DHCP_HARDWARE_TYPE_10_EHTHERNET     1
 
-#define DHCP_OPTION_DISCOVER                1
-#define DHCP_OPTION_OFFER                   2
-#define DHCP_OPTION_REQUEST                 3
-#define DHCP_OPTION_PACK                    4
+#define DHCP_DISCOVER 1
+#define DHCP_OFFER    2
+#define DHCP_REQUEST  3
+#define DHCP_DECLINE  4
+#define DHCP_ACK      5
+#define DHCP_NAK      6
 
 #define DHCP_CLIENT_PORT    68
 
 #define DHCP_MAGIC_COOKIE   0x63825363
+#define DHCP_OPT_PAD      0
+#define DHCP_OPT_SUBNET   1
+#define DHCP_OPT_ROUTER   3
+#define DHCP_OPT_DNS      6
+#define DHCP_OPT_LEASE    51
+#define DHCP_OPT_MSG_TYPE 53
+#define DHCP_OPT_SERVERID 54
+#define DHCP_OPT_END      255
 
 typedef enum {
     VERBOSE_LEVEL_NONE,
