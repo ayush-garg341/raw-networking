@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from socket import *
 import os
 import sys
@@ -76,8 +78,13 @@ def receiveOnePing(mySocket, ID, timeout, destAddr, sequence_number) -> tuple[st
                 f"64 bytes from {addr[0]}: icmp_seq={sequence_number} ttl={ttl} time={rtt_ms}"
             )
 
-            # Fill in end
-
+        elif icmp_type == 3:
+            print("icmp type 3")
+            if code == 0:
+                return ("Destination Network Unreachable", rtt_ms)
+            elif code == 1:
+                return ("Destination Host Unreachable", rtt_ms)
+        # Fill in end
         timeLeft = timeLeft - howLongInSelect
         if timeLeft <= 0:
             return ("Request timed out.", rtt_ms)
@@ -133,18 +140,25 @@ def ping(host, timeout=1):
     total_sent = 0
 
     sequence_number = 1
+    start = time.time()
     try:
         while 1:
             total_sent += 1
             delay = doOnePing(dest, timeout, sequence_number)
             # print("delay: ", delay)
-            _, rtt = delay
-            if min_rtt is None:
-                min_rtt = rtt
-                max_rtt = rtt
-            min_rtt = min(min_rtt, rtt)
-            max_rtt = max(max_rtt, rtt)
+            msg, rtt = delay
+            if (
+                msg == "Destination Network Unreachable"
+                or msg == "Destination Host Unreachable"
+            ) and rtt == -1:
+                print(msg)
+                break
             if rtt != -1:
+                if min_rtt is None:
+                    min_rtt = rtt
+                    max_rtt = rtt
+                min_rtt = min(min_rtt, rtt)
+                max_rtt = max(max_rtt, rtt)
                 total_rtt += rtt
             else:
                 failed += 1
@@ -152,13 +166,17 @@ def ping(host, timeout=1):
             time.sleep(1)  # one second
             sequence_number += 1
     except KeyboardInterrupt:
-        print("\nCtrl+C detected! Cleaning up and exiting...")
         failed_pct = (failed / total_sent) * 100
-        print(
-            f"{total_sent} packets transmitted, {total_sent - failed} packets received, {failed_pct}% packet loss"
-        )
-        avg_rtt = total_rtt / (total_sent - failed)
-        print(f"round-trip min/avg/max = {min_rtt}/{avg_rtt}/{max_rtt} ms")
+        if total_sent == failed:
+            print(
+                f"{total_sent} packets transmitted, 0 received, 100% packet loss, time {(time.time() - start)*1000}ms"
+            )
+        else:
+            print(
+                f"{total_sent} packets transmitted, {total_sent - failed} packets received, {failed_pct}% packet loss"
+            )
+            avg_rtt = total_rtt / (total_sent - failed)
+            print(f"round-trip min/avg/max = {min_rtt}/{avg_rtt}/{max_rtt} ms")
 
 
 if __name__ == "__main__":
